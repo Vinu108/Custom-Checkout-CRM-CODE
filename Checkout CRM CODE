@@ -1,0 +1,388 @@
+<script>
+	function isExpired(item) {
+  	const thirtyMinutes = 1800000; // 30 min
+  	item = JSON.parse(item);
+  	return !item?.lastUpdate || Date.now() - item?.lastUpdate > thirtyMinutes;
+	}
+
+	const MAX_RETRIES = 3;
+	const RETRY_DELAY = 25;
+
+	async function fetchWithRetry(path, cache = true) {
+  let item = localStorage.getItem(path);
+
+  if (cache && item && !isExpired(item)) {
+    return JSON.parse(item).data;
+  }
+
+  let retryCount = 0;
+  while (retryCount < MAX_RETRIES) {
+    try {
+      const response = await fetch(path);
+      if (!response.ok) {
+        throw new Error(
+          `Error fetching details on ${path}: ${response.status}`
+        );
+      }
+      let data = await response.json(); // success path
+      if (cache) {
+        localStorage.setItem(
+          path,
+          JSON.stringify({
+            data: data,
+            lastUpdate: Date.now(),
+          })
+        );
+      }
+      return data;
+    } catch (error) {
+      console.error(error);
+    }
+    await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY));
+    retryCount++;
+  	}
+  throw new Error(`Error fetching details`);
+	}
+
+	function shopID() {
+  return window.Shopify?.shop?.split(".")?.[0];
+	}
+
+	// function storeDetailsURL() {
+	//   const BACKEND_URL = 'storefront.phecomm.com';
+	//   let shopId = shopID();
+	//   return `https://${BACKEND_URL}/storefront/api/v1/store/details/${shopId}`;
+	// }
+
+	function getCookie(name) {
+  const value = `; ${document.cookie}`;
+  const parts = value.split(`; ${name}=`);
+  if (parts.length === 2) return parts.pop()?.split(";").shift();
+  return null;
+	}
+
+	async function getCartID() {
+  try {
+    // eslint-disable-next-line no-undef
+    const cart = await fetchWithRetry("/cart.js", (cache = false));
+    return cart.token;
+  } catch {
+    return getCookie("cart").split("%3Fkey")[0];
+  }
+	}
+
+	async function getCheckoutURL() {
+  const checkoutUrl = "https://secureorder.suprememale.com/"; 
+  let destination = new URL(checkoutUrl);
+  destination.searchParams.append("store", shopID());
+  destination.searchParams.append("cart", await getCartID());
+
+  if(window.token){
+      destination.searchParams.append('event-token',window.token);
+  }
+
+  const customerCurrency = sessionStorage.getItem("buckscc_customer_currency");
+  const conversionRatesString = sessionStorage.getItem(
+    "bucksccConversionRates"
+  );
+
+  if (customerCurrency && conversionRatesString) {
+    const cleanedCurrency = customerCurrency.replace(/"/g, "");
+    destination.searchParams.append("target_currency", cleanedCurrency);
+
+    try {
+      const conversionRates = JSON.parse(conversionRatesString);
+      if (conversionRates.currencyRateToday) {
+        const ratesMatch =
+          conversionRates.currencyRateToday.match(/rates:\s*(\{[^}]+\})/);
+        if (ratesMatch) {
+          const ratesObject = JSON.parse(ratesMatch[1]);
+          if (ratesObject[cleanedCurrency]) {
+            const rate = parseFloat(ratesObject[cleanedCurrency]);
+            const inverseRate = 1 / rate;
+            destination.searchParams.append("cc_rate", inverseRate.toFixed(6));
+          }
+        }
+      }
+    } catch (error) {
+      console.error("Error parsing conversion rates:", error);
+    }
+  }
+
+  try {
+    const trafficSource = getTrafficSource() || "";
+    if (trafficSource) {
+      destination.searchParams.append("trafficSource", trafficSource);
+    }
+  } catch {
+    console.log("Error getting traffic source");
+  }
+
+  return destination.toString();
+	}
+
+	async function redirectToPage(event) {
+  console.log("Redirecting to checkout");
+  //event.stopImmediatePropagation();
+  //event.preventDefault();
+  //event.stopPropagation();
+  window.location.href = await getCheckoutURL();
+	}
+
+	// Watches for changes being made to the DOM
+	function claimRedirectAndWatch() {
+  // begin watching the dom.
+  const observer = new MutationObserver(claimRedirect);
+  observer.observe(document.body, { childList: true, subtree: true }); // Start observing the DOM
+  claimRedirect(); // claimRedirect once in case the DOM was fully loaded before observe was called.
+	}
+
+	async function addToCartFunction(variant_id, qty, stop_next = 0) {
+  let formData = new FormData();
+  formData.append("items[0][id]", variant_id);
+  formData.append("items[0][quantity]", qty);
+
+  try {
+    const response = await fetch("/cart/add.js", {
+      method: "POST",
+      body: formData,
+    });
+    const data = await response.json();
+    return data;
+  } catch (error) {
+    console.error("Error adding to cart:", error);
+    return null;
+  }
+	}
+
+	function claimRedirect() {
+  let elements = ["checkout"];
+
+  elements = elements
+    .map((id) => Array.from(document.getElementsByName(id)))
+    .flat()
+    .filter((e) => e && !e.phx_claimRedirect2);
+
+  if (elements.length > 0) {
+    elements.forEach((element) => {
+      element.style.display = "none";
+      element.phx_claimRedirect2 = true;
+
+      // Clone the element
+      const clonedElement = element.cloneNode(true);
+      clonedElement.id = `new-${element.classList[0] || "element"}`; // Handle space issue in className
+      clonedElement.type = "submit";
+      clonedElement.phx_claimRedirect2 = true;
+      clonedElement.style.display = "";
+      clonedElement.addEventListener("click", redirectToPage, true);
+
+      // Replace the old element with the clone
+      element.parentNode.replaceChild(clonedElement, element);
+      console.log(`Added phoenix event listener to element`);
+    });
+    console.log("Completed claimRedirect attempt on DOM change");
+  }
+  
+    // Handle the custom checkout button with ID "mu-checkout-button"
+  const muCheckoutButton = document.getElementById("mu-checkout-button");
+  if (muCheckoutButton && !muCheckoutButton.phx_claimRedirect2) {
+    muCheckoutButton.phx_claimRedirect2 = true;
+    muCheckoutButton.addEventListener("click", redirectToPage, true);
+    console.log("Added redirectToPage event to mu-checkout-button");
+  }
+  
+  // Shadow DOM Handling
+  const shadowHost = document.querySelector("#upCart");
+
+  if (shadowHost) {
+    const shadowRoot = shadowHost.shadowRoot;
+
+    const observeChanges = () => {
+      const observer = new MutationObserver(() => {
+        const checkoutLink = shadowRoot?.querySelector(
+          ".upcart-checkout-button-container a"
+        );
+
+        if (checkoutLink && !checkoutLink.phx_claimRedirect2) {
+          checkoutLink.phx_claimRedirect2 = true;
+
+          // Modify existing attributes
+          checkoutLink.href = "";
+          checkoutLink.dataset.disableRecharge = false;
+
+          checkoutLink.addEventListener("click", redirectToPage, true);
+
+          console.log("Modified the checkout link inside the Shadow DOM");
+        }
+      });
+
+      observer.observe(shadowRoot, { childList: true, subtree: true });
+    };
+
+    observeChanges();
+  }
+
+  function handleKachingBundle() {
+    const kachingBundle = document.querySelector("kaching-bundle");
+    if (kachingBundle) {
+      console.log("kaching-bundle detected");
+      processKachingElements(kachingBundle);
+    }
+  }
+
+  // Function to process elements inside kaching-bundle
+  function processKachingElements(kachingBundle) {
+    console.log("Processing Kaching Bundle Elements");
+
+    const elementsToProcess = ["add"]
+      .map((id) => Array.from(document.getElementsByName(id))) // Get elements inside kaching-bundle
+      .flat()
+      .filter((e) => e && !e.phx_claimRedirect2);
+
+    if (elementsToProcess.length > 0) {
+      elementsToProcess.forEach((element) => {
+        element.phx_claimRedirect2 = true;
+
+        const clonedElement = element.cloneNode(true);
+        clonedElement.id = `new-${element.classList[0] || "element"}`;
+        clonedElement.type = "submit";
+        clonedElement.phx_claimRedirect2 = true;
+        clonedElement.style.display = "";
+        clonedElement.addEventListener(
+          "click",
+          (event) => {
+            let selectedQuantity = 0;
+            document
+              .querySelectorAll('input[name="quantity"]')
+              .forEach((item) => {
+                selectedQuantity = item.value;
+              });
+
+            const productButton = document.querySelector("gp-product-button");
+            if (productButton) {
+              event.preventDefault();
+
+              try {
+                let productData = JSON.parse(
+                  productButton.getAttribute("gp-data") || "{}"
+                );
+                let { variantID } = productData;
+
+                if (variantID && selectedQuantity) {
+                  const res = addToCartFunction(variantID, selectedQuantity, 0);
+                  if (res) {
+                    redirectToPage(event);
+                  }
+                }
+              } catch (error) {
+                console.error("Invalid JSON data in gp-product-button", error);
+              }
+            }
+          },
+          true
+        );
+
+        element.parentNode.replaceChild(clonedElement, element);
+      });
+
+      console.log("Completed claimRedirect attempt inside kaching-bundle");
+    }
+  }
+
+  // Mutation Observer to detect when `kaching-bundle` is added to the DOM
+  const observer = new MutationObserver((mutations) => {
+    mutations.forEach((mutation) => {
+      if ([...mutation.addedNodes].some((node) => node)) {
+        console.log("Detected kaching-bundle in the DOM");
+        handleKachingBundle();
+      }
+    });
+  });
+
+  // Start observing the body for added nodes
+  observer.observe(document.body, { childList: true, subtree: true });
+
+  // Run initially in case the element is already in the DOM
+  handleKachingBundle();
+	}
+
+	async function main() {
+  // Call the setTrafficSource function to initiate the process
+  document.addEventListener("DOMContentLoaded", (_event) => {
+    claimRedirectAndWatch();
+  });
+  setTrafficSource();
+	}
+
+	// To set traffic source
+	// Function to check if trafficSource parameter is already set
+	function isTrafficSourceSet() {
+  const urlParams = new URLSearchParams(window.location.search);
+  return urlParams.has("trafficSource");
+	}
+
+	// Function to get the referrer
+	function getReferrer() {
+  return document.referrer;
+	}
+
+	function getTrafficSource() {
+  const urlParams = new URLSearchParams(window.location.search);
+  return urlParams.get("trafficSource");
+	}
+
+	// function getFbclid() {
+	//   const urlParams = new URLSearchParams(window.location.search);
+	//   const fbclid = urlParams.get('fbclid') || '';
+	//   return fbclid;
+	// }
+
+	// Function to capture and process the referrer URL
+	function processReferrer() {
+  const referrer = getReferrer();
+  let hostname = "";
+  try {
+    hostname = new URL(referrer).hostname;
+  } catch (error) {
+    console.error("Invalid referrer URL:", error, referrer);
+  }
+  return hostname;
+	}
+	// Function to set Parameters to the URL
+	function setParams(name) {
+  const urlParams = new URLSearchParams(window.location.search);
+  urlParams.set("trafficSource", name);
+  return urlParams;
+	}
+
+	// Function to set the trafficSource parameter
+	function setTrafficSource() {
+  // Check if trafficSource parameter is already set
+  if (isTrafficSourceSet()) {
+    return;
+  }
+  const referrerHostname = processReferrer();
+  const currentDomain = window.location.hostname;
+  // Check if the referrer hostname and current domain are different
+  if (referrerHostname !== currentDomain) {
+    const urlParams = setParams(referrerHostname);
+    const newUrl = window.location.pathname + "?" + urlParams.toString();
+    window.history.replaceState({}, "", newUrl);
+    return;
+  }
+  // if came from shopify, so we need to extract the referrer from query params
+  const referrerName = getReferrer();
+  const urlParams = new URL(referrerName);
+  const trafficSourceValue = urlParams.searchParams.get("trafficSource");
+  if (!trafficSourceValue) {
+    return;
+  }
+  // If trafficSource is set in referrer URL, update current URL with the same trafficSource value
+  const currentUrlParams = setParams(trafficSourceValue);
+  const newUrl = window.location.pathname + "?" + currentUrlParams.toString();
+  window.history.replaceState({}, "", newUrl);
+	}
+
+	main();
+
+</script>
